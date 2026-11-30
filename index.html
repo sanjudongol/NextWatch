@@ -686,6 +686,19 @@ header::after{content:"";grid-column:1/-1;height:8px;background-image:radial-gra
 #pick::before{content:"";position:absolute;left:12px;right:12px;top:7px;height:8px;background-image:radial-gradient(circle,var(--gold) 0 2.5px,transparent 3px);background-size:16px 8px}
 #bnav button.on{color:var(--ac)}
 #pick .checks .on{border-color:var(--gold)!important}
+#pick{--seg:#3A332D;--red:#FF8A7A}
+#pick .pickhead{font-family:var(--disp);font-weight:400;font-size:1.6rem;letter-spacing:.04em;text-transform:uppercase;color:var(--gold)}
+#pick .pickhead div{font-family:"Instrument Sans",sans-serif;font-size:15px;letter-spacing:0;text-transform:none}
+#pick #again{background:var(--gold);color:#1A1715;border:0;font-weight:700}
+#pick #sharepick{background:transparent;border:1.5px solid var(--mu);color:var(--tx)}
+@media (max-width:620px){
+  body.sheetopen #pick{border:0!important;border-top:3px solid var(--gold)!important;border-radius:12px 12px 0 0!important;padding-top:22px!important}
+  #pick .pickhead{display:block}
+  #pick .pickhead div{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;margin-top:8px}
+  #pick .pickhead div .chip{grid-column:span 2;min-height:40px;padding:0 6px;justify-content:center;text-align:center;border-radius:4px}
+  #pick #again{grid-column:span 4;order:5;min-height:48px;font-size:16px}
+  #pick #sharepick{order:6;min-height:48px}
+}
 </style>
 <!-- Vercel Web Analytics: anonymous visitor counts, no cookies -->
 <script>window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };</script>
