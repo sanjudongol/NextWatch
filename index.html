@@ -7,6 +7,9 @@
 <meta name="description" content="Find well-rated movies and series included with your streaming subscriptions.">
 <link rel="icon" href="/icons/favicon-64.png" type="image/png">
 <link rel="manifest" href="/manifest.webmanifest">
+<link rel="preconnect" href="https://tzoutnffrvbzjbdigsfa.supabase.co" crossorigin>
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <meta name="theme-color" content="#EDE3CF" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#141210" media="(prefers-color-scheme: dark)">
@@ -799,6 +802,8 @@ header::after{content:"";grid-column:1/-1;height:8px;background-image:radial-gra
 
 <script type="module">
 const DEMO = new URLSearchParams(location.search).has("demo");
+// start downloading the database library right away, alongside everything else
+const sbLib = DEMO ? null : import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm");
 // arriving from a "reset your password" email (read before Supabase tidies the address bar)
 let RECOVERY = /type=recovery/.test(location.hash) || new URLSearchParams(location.search).has("reset");
 const $ = (id) => document.getElementById(id);
@@ -869,7 +874,10 @@ const YT_SUBS = { // same keys as YT_TOPICS in api/youtube.js
   podcasts: [["podnew", "New episodes"], ["podnews", "News & politics"], ["podcomedy", "Comedy"], ["podinterviews", "Interviews"], ["podcrime", "True crime"], ["podscience", "Science & health"], ["podsports", "Sports"], ["podbiz", "Business & tech"]], // same keys as PODCASTS in api/youtube.js
 };
 // English only (same rule as api/youtube.js): hides older saved videos in another language or script
-const ytForeign = (t) => { if (t.lang && !/^en|^zxx/i.test(t.lang)) return true; if (/\b(telugu|tamil|malayalam|kannada|hindi|bhojpuri|gujarati|marathi|punjabi|bengali|bangla|odia|urdu|nepali|sinhala|tagalog|dubbed|full (?:hd |youtube |length )?(?:movie|film)|yt film|south indian)\b/i.test(t.title + " " + (t.channel || ""))) return true; const all = (t.title.match(/\p{L}/gu) || []).length; return all > 3 && (t.title.match(/[A-Za-z\u00C0-\u024F]/g) || []).length / all < 0.7; };
+const ytForeign0 = (t) => { if (t.lang && !/^en|^zxx/i.test(t.lang)) return true; if (/\b(telugu|tamil|malayalam|kannada|hindi|bhojpuri|gujarati|marathi|punjabi|bengali|bangla|odia|urdu|nepali|sinhala|tagalog|dubbed|full (?:hd |youtube |length )?(?:movie|film)|yt film|south indian)\b/i.test(t.title + " " + (t.channel || ""))) return true; const all = (t.title.match(/\p{L}/gu) || []).length; return all > 3 && (t.title.match(/[A-Za-z\u00C0-\u024F]/g) || []).length / all < 0.7; };
+const ytMemo = new WeakMap(); // per video: [foreign?, kids?] never change, so work them out once
+const ytFlags = (t) => { let v = ytMemo.get(t); if (!v) ytMemo.set(t, (v = [ytForeign0(t), KIDS_RE.test(t.title + " " + (t.channel || ""))])); return v; };
+const ytForeign = (t) => ytFlags(t)[0];
 // watched but no Not for me / Liked / Loved yet; "To rate" shows yours, or (switch) the ones waiting on your partner. Not YouTube videos
 const myUnrated = (t) => t.kind !== "yt" && iSaw(t.id) && !S.rate.get(t.id);
 const theirUnrated = (t) => t.kind !== "yt" && !!S.partner && theySaw(t.id) && !S.pRate.get(t.id);
@@ -939,7 +947,7 @@ const pName = () => (S.partner && S.partner.name) || "Partner";
 
 // ---------------- data layer: Supabase ----------------
 async function supabaseApi(cfg) {
-  const { createClient } = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm");
+  const { createClient } = await sbLib;
   const sb = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, { auth: { persistSession: true, detectSessionInUrl: true } });
   const must = ({ data, error }) => { if (error) throw new Error(error.message); return data; };
   const a = {
@@ -953,7 +961,15 @@ async function supabaseApi(cfg) {
       if (d.user && Array.isArray(d.user.identities) && d.user.identities.length === 0) throw new Error("already registered");
       return d;
     },
-    async signOut() { await sb.auth.signOut({ scope: "local" }); }, // this browser only — never kicks out other devices
+    async signOut() { idb.del("snap"); await sb.auth.signOut({ scope: "local" }); }, // this browser only — never kicks out other devices
+    // what this device showed last time, so the app can appear at once while fresh data loads
+    async snapshot() {
+      const session = await a.session(); if (!session) return null;
+      const [snap, cat] = await Promise.all([idb.get("snap"), titleCache.mem || idb.get("titles")]);
+      if (!snap || snap.uid !== session.user.id || !cat || !cat.list) return null;
+      titleCache.mem = cat;
+      return { ...snap.d, titles: cat.list, lastUpdated: cat.last };
+    },
     async load() {
       const session = await a.session(); const uid = session.user.id;
       // The catalog (3,000+ titles) is kept on the device: after the first load only what changed is downloaded.
@@ -968,13 +984,19 @@ async function supabaseApi(cfg) {
         };
         const cached = titleCache.mem || (await idb.get("titles"));
         if (cached && cached.last && Date.now() - (cached.full || 0) < 7 * 864e5) {
-          const [changed, ids] = await Promise.all([
+          const [changed, total] = await Promise.all([
             pages(() => sb.from("titles").select("data,updated_at").gt("updated_at", cached.last).order("id"), 1), // usually a handful
-            pages(() => sb.from("titles").select("id").order("id")),                                                 // to drop removed titles
+            sb.from("titles").select("id", { count: "exact", head: true }).then((r) => (r.error ? null : r.count)), // one number, not every id
           ]);
-          const live = new Set(ids.map((r) => r.id)), byId = new Map(cached.list.filter((t) => live.has(t.id)).map((t) => [t.id, t]));
+          const byId = new Map(cached.list.map((t) => [t.id, t]));
           let last = cached.last;
           changed.forEach((r) => { byId.set(r.data.id, r.data); if (r.updated_at > last) last = r.updated_at; });
+          // every live title is now in byId, so if the counts match nothing was removed; only then is the full id list needed
+          if (total == null || byId.size !== total) {
+            const live = new Set((await pages(() => sb.from("titles").select("id").order("id"))).map((r) => r.id));
+            for (const id of byId.keys()) if (!live.has(id)) byId.delete(id);
+          }
+          if (!changed.length && byId.size === cached.list.length) { titleCache.mem = cached; return { titles: cached.list, last: cached.last }; } // nothing new: skip rewriting the cache
           titleCache.mem = { list: [...byId.values()], last, full: cached.full };
         } else {
           const rows = await pages(() => sb.from("titles").select("data,updated_at").order("id"));
@@ -984,27 +1006,30 @@ async function supabaseApi(cfg) {
         idb.set("titles", titleCache.mem); // save for next time (in the background)
         return { titles: titleCache.mem.list, last: titleCache.mem.last };
       }
-      let me = must(await sb.from("profiles").select("id,name,invite_code,partner_id").eq("id", uid).maybeSingle());
-      if (!me) { await new Promise((r) => setTimeout(r, 800)); me = must(await sb.from("profiles").select("id,name,invite_code,partner_id").eq("id", uid).maybeSingle()); }
-      if (!me) throw new Error("Your profile wasn’t created. Re-run the database setup script in Supabase.");
-      // everything else loads at the same time
-      const partnerP = me.partner_id ? sb.from("profiles").select("id,name,partner_id").eq("id", me.partner_id).maybeSingle().then(must) : Promise.resolve(null);
+      // everything loads at the same time; profiles returns your row and your partner's (both are readable to you)
+      const profP = async () => {
+        let rows = must(await sb.from("profiles").select("id,name,invite_code,partner_id"));
+        if (!rows.some((r) => r.id === uid)) { await new Promise((r) => setTimeout(r, 800)); rows = must(await sb.from("profiles").select("id,name,invite_code,partner_id")); }
+        return rows;
+      };
       const opt = (q) => q.then((r) => r.data || []); // tables that may not exist on older setups
-      const [partner0, cat, marks, views, follows, picks, sections, ytTopics] = await Promise.all([
-        partnerP, loadTitles(),
+      const [profs, cat, marks, views, follows, picks, sections, ytTopics, pSkip] = await Promise.all([
+        profP(), loadTitles(),
         sb.from("marks").select("user_id,title_id,status").then(must),
         sb.from("views").select("user_id,title_id,seasons,rating").then(must),
         opt(sb.from("follows").select("user_id,channel_id,channel_name")),       // channels you follow
         opt(sb.from("picks").select("user_id,title_id,created_at")),              // hand-picked for each other
         opt(sb.from("sections").select("user_id,key,label,base,filters,created_at").order("created_at")), // saved sections
         opt(sb.from("yt_topics").select("user_id,key,label,created_at").order("created_at")),             // your own YouTube topics
+        sb.rpc("partner_skipped").then((r) => (r.data || []).map((x) => (typeof x === "string" ? x : Object.values(x)[0]))), // titles your partner isn't interested in (left out of "New to both")
       ]);
-      const partner = partner0 && partner0.partner_id === uid ? partner0 : null;
+      const me = profs.find((r) => r.id === uid);
+      if (!me) throw new Error("Your profile wasn’t created. Re-run the database setup script in Supabase.");
+      const p0 = me.partner_id && profs.find((r) => r.id === me.partner_id);
+      const partner = p0 && p0.partner_id === uid ? { id: p0.id, name: p0.name, partner_id: p0.partner_id } : null;
       const { titles, last } = cat;
-      // titles your partner isn't interested in: only used to leave them out of "New to both"
-      const pSkip = partner ? (must(await sb.rpc("partner_skipped")) || []).map((x) => (typeof x === "string" ? x : Object.values(x)[0])) : [];
-      return {
-        pSkip: new Set(pSkip),
+      const out = {
+        pSkip: new Set(partner ? pSkip : []),
         titles, me, partner, lastUpdated: last,
         marks: new Map(marks.filter((m) => m.user_id === uid).map((m) => [m.title_id, m.status])),
         pMarks: new Map(marks.filter((m) => partner && m.user_id === partner.id).map((m) => [m.title_id, m.status])),
@@ -1021,6 +1046,9 @@ async function supabaseApi(cfg) {
         sections: sections.filter((x) => x.user_id === uid || (partner && x.user_id === partner.id)),
         pPicks: new Map(picks.filter((x) => partner && x.user_id === partner.id).map((x) => [x.title_id, x.created_at])),
       };
+      const { titles: _t, ...rest } = out;
+      idb.set("snap", { uid, d: rest }); // for an instant start next time (the catalog itself is cached separately)
+      return out;
     },
     async setMark(titleId, status) {
       if (status) must(await sb.from("marks").upsert({ user_id: S.me.id, title_id: titleId, status }));
@@ -1149,6 +1177,8 @@ function demoApi() {
 
 // ---------------- derived helpers ----------------
 const all = () => S.titles;
+const idIndex = new WeakMap(); // id → title, rebuilt whenever S.titles is replaced
+const byIdT = (id) => { let m = idIndex.get(S.titles); if (!m) idIndex.set(S.titles, (m = new Map(S.titles.map((t) => [t.id, t])))); return m.get(id); };
 const moodsOf = (t) => [...new Set((t.genres || []).flatMap((g) => MOODS_BY_GENRE[g] || []))];
 const iSaw = (id) => S.views.has(id);
 const theySaw = (id) => S.pViews.has(id);
@@ -1217,8 +1247,10 @@ const GROUPS = [
   ["directors", "film", "Directors", ["directors"]],
 ];
 const groupOf = (v) => (GROUPS.find((g) => g[3].includes(v)) || GROUPS[0])[0];
-const phone = () => innerWidth < 620;
-const grouped = () => innerWidth < 620 || innerWidth >= 900; // phone tab bar or desktop sidebar
+const phoneMq = matchMedia("(max-width: 619.98px)"); // same as innerWidth < 620, but reading it never forces a page layout
+const phone = () => phoneMq.matches;
+const wideMq = matchMedia("(min-width: 900px)");
+const grouped = () => phoneMq.matches || wideMq.matches; // phone tab bar or desktop sidebar
 // picks from your partner you haven't looked at yet (cleared when you open that list)
 const newPicks = () => [...S.pPicks].filter(([id, at]) => Date.parse(at) > (F.picksSeen || 0)).length;
 function renderNav(tabs, count) {
@@ -1244,7 +1276,7 @@ function syncControls() {
   if (isUs(F.cat) && !secOf(F.cat)) F.cat = "movies"; // a saved section that was deleted
   if (F.cat !== "youtube" && !catList().some(([k]) => k === F.cat) && catList().length) F.cat = catList()[0][0];
   $("cats").innerHTML = catList().map(([k, l]) => `<button class="${F.cat === k ? "on" : ""}" data-cat="${k}" title="${esc(l)}">${esc(SHORT[k] || l)}</button>`).join("") + `<button class="catedit" id="cateditbtn" title="Add or edit sections" aria-label="Add or edit sections">＋<span class="cl"> Edit</span></button>`;
-  const onCat = $("cats").querySelector(".on"); if (onCat && phone()) { const c = $("cats"), l = onCat.offsetLeft, r = l + onCat.offsetWidth; if (l < c.scrollLeft || r > c.scrollLeft + c.clientWidth) c.scrollLeft = l - 24; }
+  const onCat = $("cats").querySelector(".on"); if (onCat && phone()) requestAnimationFrame(() => { const c = $("cats"), l = onCat.offsetLeft, r = l + onCat.offsetWidth; if (l < c.scrollLeft || r > c.scrollLeft + c.clientWidth) c.scrollLeft = l - 24; }); // measured after the frame is laid out, not mid-render
   const topCat = F.cat === "movies" || F.cat === "series";
 
   $("typebox").hidden = topCat; // the section already picks movies or series
@@ -1381,7 +1413,7 @@ function filteredAll(cats = curCats()) {
   if (cats.length === 1 && cats[0] === "youtube") {
     const mode = curYtMode(), fresh = Date.now() - 4 * 864e5;
     return all().filter((t) => t.kind === "yt" && !iSaw(t.id) && S.marks.get(t.id) !== "skipped"
-      && (YT_SUBS[mode] || !KIDS_RE.test(t.title + " " + (t.channel || ""))) // no kids' videos in Trending / Most viewed
+      && (YT_SUBS[mode] || !ytFlags(t)[1]) // no kids' videos in Trending / Most viewed
       && !ytForeign(t)
       && (YT_SUBS[mode] ? t.topic === mode && (!F.ytSub || t.sub === F.ytSub || (F.ytSub === "podnew" && Date.parse(t.released) > Date.now() - 9 * 864e5)) && (!ytMaxAge(t) || Date.parse(t.released) > Date.now() - ytMaxAge(t) * 864e5) : mode.startsWith("ut-") ? t.topic === "custom" && t.sub === mode : mode === "sidemen" ? t.topic === "sidemen" : mode === "following" ? favCh(t) : mode === "alltime" ? t.alltime && !t.topic : t.trendingAt && Date.parse(t.trendingAt) > fresh)
       && (F.view !== "together" || (!theySaw(t.id) && !S.pSkip.has(t.id))));
@@ -1547,7 +1579,7 @@ function renderSub(note) {
   if (S.me && !note) {
     chip.hidden = false;
     chip.className = "pill" + (S.partner ? " linked" : "");
-    chip.textContent = S.partner ? `Watching with ${pName()}` : innerWidth < 620 ? "Link your partner" : "Just you · Link your partner";
+    chip.textContent = S.partner ? `Watching with ${pName()}` : phone() ? "Link your partner" : "Just you · Link your partner";
     chip.title = S.partner ? "See what you share with your partner" : "Link with your partner to track what you’ve both watched";
   }
 }
@@ -1612,7 +1644,12 @@ function render() {
   else if (F.view === "all") empty = all().length ? "Nothing matches these filters. Try lowering a score, widening the dates, or tapping Reset filters." : "No titles yet. Tap Sync to pull in the catalog — the first sync takes a minute or two.";
   const compact = F.layout === "list" && F.cat !== "youtube";
   $("grid").className = compact ? "list" : "";
-  $("grid").innerHTML = list.length ? list.map((t) => t.kind === "yt" ? vid(t) : compact ? (openRow === t.id ? card(t, true) : row(t)) : card(t)).join("") : `<div class="empty">${empty}</div>`;
+  // long lists are built a batch at a time as you scroll (a phone shows a handful; building 400+ cards at once made every tap slow)
+  const gkey = JSON.stringify(F) + "|" + q;
+  grid.items = list; grid.html = (t) => t.kind === "yt" ? vid(t) : compact ? (openRow === t.id ? card(t, true) : row(t)) : card(t);
+  if (gkey !== grid.key) { grid.key = gkey; grid.shown = GRID_FIRST; } // same view and filters (say, after tapping Want): keep what's already shown
+  $("grid").innerHTML = list.length ? list.slice(0, grid.shown).map(grid.html).join("") : `<div class="empty">${empty}</div>`;
+  gridMore();
   renderShelves(list); renderDetail();
   // iPhone: on Home the section pills come before All / New to both; on Lists and Watched the pills sit under the count and Sort & Filter
   if (phone()) {
@@ -1622,6 +1659,24 @@ function render() {
   }
   $("allhead").hidden = !phone() || $("shelves").hidden || !document.querySelector("#shelves .shelfend"); // iPhone: heading sits under the season news
   renderPick(); renderSub(); renderAlert(); renderTips(); if (moodRes) { moodRes.picks = moodPicks(moodRes.want); renderMood(); }
+}
+// ---------------- the main list, in batches ----------------
+const GRID_FIRST = 40, GRID_NEXT = 60;
+const grid = { items: [], html: null, key: null, shown: GRID_FIRST };
+const gridEnd = document.createElement("div"); gridEnd.id = "gridend"; gridEnd.style.cssText = "grid-column:1/-1;height:1px";
+const gridObs = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) gridMore(true); }, { rootMargin: "1200px 0px" });
+gridObs.observe(gridEnd);
+function gridMore(add) {
+  const g = $("grid");
+  if (add && grid.shown < grid.items.length) {
+    const from = grid.shown; grid.shown = Math.min(grid.items.length, from + GRID_NEXT);
+    const html = grid.items.slice(from, grid.shown).map(grid.html).join("");
+    if (gridEnd.parentNode === g) gridEnd.insertAdjacentHTML("beforebegin", html); else g.insertAdjacentHTML("beforeend", html);
+  }
+  if (grid.shown < grid.items.length) {
+    if (g.lastElementChild !== gridEnd) g.append(gridEnd);
+    gridObs.unobserve(gridEnd); gridObs.observe(gridEnd); // re-check: if the end is still near the screen, the next batch follows
+  } else gridEnd.remove();
 }
 // ---------------- "for you": tonight's pick + short rows at the top of a section ----------------
 let heroShift = 0, detailId = null, rowsOpen = false;
@@ -1679,7 +1734,7 @@ function renderShelves(list) {
   el.hidden = false;
 }
 function renderDetail() {
-  const el = $("detail"), t = detailId && all().find((x) => x.id === detailId);
+  const el = $("detail"), t = detailId && byIdT(detailId);
   if (!t) { el.hidden = true; el.innerHTML = ""; document.body.classList.remove("noscroll"); return; }
   el.innerHTML = `<div class="dsheet" role="dialog" aria-modal="true"><button class="dclose" id="detailclose" aria-label="Close">✕</button>${t.kind === "yt" ? vid(t) : card(t)}</div>`;
   el.hidden = false; document.body.classList.add("noscroll");
@@ -1856,7 +1911,7 @@ function showDirector(name) { showPerson(name); }
 function renderTips() {
   const box = $("tipsbox");
   if (local.get("wf-tips-done", false) || !S.me) { box.innerHTML = ""; return; }
-  const ph = innerWidth < 620;
+  const ph = phone();
   box.innerHTML = `<div class="tips"><div class="tipshead"><b>Quick tips</b><button class="btn" id="tipsok">Got it</button></div><ol>
     <li><b>Tap a title</b> to see its summary, cast and where to watch.</li>
     <li><b>Mark it:</b> Seen, Want or ✕ Not interested${"ontouchstart" in window ? " (or swipe right / left)" : ""}. Titles you both Want go to <b>Our list</b>.</li>
@@ -1886,7 +1941,7 @@ let choosing = false, pickType = "";
 const typeChips = () => [["Movie", "Movie"], ["Series", "Series"], ["", "Either"]]
   .map(([v, l]) => `<button class="chip ${pickType === v && pickId ? "on" : ""}" data-pick="${v}">${l}</button>`).join("");
 function renderPick() {
-  const el = $("pick"), t = pickId && all().find((x) => x.id === pickId);
+  const el = $("pick"), t = pickId && byIdT(pickId);
   if (choosing && !t) {
     el.innerHTML = `<div class="pagehead"><button class="btn" id="closepick" aria-label="Close"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg></button><h2>Surprise me with…</h2></div><div class="muted">Picks from everything you haven’t seen, whatever filters you have on.</div>${minChips()}
       <div class="choose"><button class="btn primary" data-pick="Movie">A movie</button><button class="btn primary" data-pick="Series">A series</button><button class="btn" data-pick="">Either</button></div>`;
@@ -1990,7 +2045,7 @@ function toast(msg, undo, label = "Undo", acts) { // acts: extra choices, e.g. [
 
 // ---------------- changes (optimistic, with undo) ----------------
 const snap = (id) => ({ mk: S.marks.get(id) || "", me: S.views.has(id), them: S.pViews.has(id), seen: S.seen.get(id) ?? null, pseen: S.pSeen.get(id) ?? null, rate: S.rate.get(id) || 0 });
-const airedNow = (id) => { const t = all().find((x) => x.id === id); return t && t.type === "Series" ? (t.aired ?? t.len ?? null) : null; };
+const airedNow = (id) => { const t = byIdT(id); return t && t.type === "Series" ? (t.aired ?? t.len ?? null) : null; };
 async function apply(id, next, prev) {
   // update screen first, then save; put it back if saving fails
   const set = (s) => {
@@ -2035,7 +2090,7 @@ async function onClick(e) {
   const b = e.target.closest("button"); if (!b) return;
   if (b.dataset.detail) { detailId = b.dataset.detail; renderDetail(); return; }
   if (b.closest("#detail") && !b.dataset.mark && !b.dataset.seen && !b.dataset.rate && !b.dataset.forp && !b.dataset.open) { detailId = null; renderDetail(); if (b.id === "detailclose") return; }
-  const name = (id) => (all().find((t) => t.id === id) || {}).title || "title";
+  const name = (id) => (byIdT(id) || {}).title || "title";
   if (b.dataset.mark) {
     const id = b.dataset.id, cur = S.marks.get(id) || "", nx = cur === b.dataset.mark ? "" : b.dataset.mark;
     change(id, { mk: nx }, nx ? `${MARK_LABEL[nx]}: ${name(id)}` : `Cleared: ${name(id)}`); return;
@@ -2050,7 +2105,7 @@ async function onClick(e) {
     const on = mine ? after.me : after.them;
     const where = mine && on && !both ? ` · waiting for ${pName()}` : "";
     // you just watched it: the tile may leave this list, so ask how it was right in the message (not for YouTube videos)
-    const t = all().find((x) => x.id === id), ask = mine && on && !s.rate && t && t.kind !== "yt";
+    const t = byIdT(id), ask = mine && on && !s.rate && t && t.kind !== "yt";
     const acts = ask ? [["Not for me", () => rateTitle(id, -1, t.title)], ["Liked it", () => rateTitle(id, 1, t.title)], ["Loved it", () => rateTitle(id, 2, t.title)]] : undefined;
     change(id, patch, (both && S.partner ? `You’ve both seen ${name(id)}, moved to Watched` : on ? `${who} watched ${name(id)}${where}` : `Unticked ${mine ? "you" : who} for ${name(id)}`) + (ask ? ". How was it?" : ""), acts);
     return;
@@ -2167,7 +2222,7 @@ async function onClick(e) {
     case "shelveson": F.shelves = true; saveF(); render(); scrollTo({ top: 0, behavior: "smooth" }); return;
     case "tipsok": local.set("wf-tips-done", true); renderTips(); return;
     case "sharepick": {
-      const t = all().find((x) => x.id === pickId); if (!t) return;
+      const t = byIdT(pickId); if (!t) return;
       const score = t.imdb != null ? `IMDb ${t.imdb.toFixed(1)}` : t.rt != null ? `RT ${t.rt}%` : "";
       const text = `How about ${t.title}${t.year ? ` (${t.year})` : ""} tonight? It’s on ${(t.services || []).join(" / ")}${score ? ` · ${score}` : ""}.`;
       try {
@@ -2295,7 +2350,7 @@ async function runSync() {
   try {
     // 4 catalog jobs at a time, with YouTube refreshing alongside: about 4× faster than one request after another
     const est = SYNC_JOBS.reduce((n, j) => n + j.pages, 0); let done = 0;
-    const show = () => { btn.textContent = innerWidth < 620 ? `${Math.min(99, Math.round((done / est) * 100))}%` : `Syncing… ${Math.min(99, Math.round((done / est) * 100))}%`; };
+    const show = () => { btn.textContent = phone() ? `${Math.min(99, Math.round((done / est) * 100))}%` : `Syncing… ${Math.min(99, Math.round((done / est) * 100))}%`; };
     show();
     const ytP = S.ytOn ? retry(() => api.youtubeStep()).then((y) => { saved += Object.values(y).reduce((n, v) => n + (typeof v === "number" ? v : 0), 0); if ((y.errors || []).some((m) => /quota/i.test(m))) errs.push(ytMsg("quota")); }, (e) => errs.push(netErr(e) ? "YouTube didn’t answer in time" : ytMsg(e.message))) : Promise.resolve();
     const queue = [...SYNC_JOBS];
@@ -2310,9 +2365,9 @@ async function runSync() {
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
-    btn.textContent = innerWidth < 620 ? "…" : "Refreshing older titles…";
+    btn.textContent = phone() ? "…" : "Refreshing older titles…";
     await retry(() => api.syncStep({ mode: "stale" }));
-    if (S.ytOn) btn.textContent = innerWidth < 620 ? "…" : "Finishing YouTube…";
+    if (S.ytOn) btn.textContent = phone() ? "…" : "Finishing YouTube…";
     await ytP;
     await reload();
     toast(`Sync done: ${saved} title${saved === 1 ? "" : "s"} added or refreshed.` + (errs.length ? ` (${errs.length} had problems: ${errs[0]})` : ""));
@@ -2413,7 +2468,17 @@ new ResizeObserver(() => document.documentElement.style.setProperty("--hh", docu
 // ---------------- startup ----------------
 let lastLoad = 0;
 async function reload() {
-  const d = await api.load();
+  let shown = false;
+  if (!lastLoad && api.snapshot) { // first load on this device session: show what we had last time straight away
+    const snap = await api.snapshot().catch(() => null);
+    if (snap) { Object.assign(S, snap); buildRanks(); buildFilters(); render(); shown = true; }
+  }
+  let d;
+  try { d = await api.load(); }
+  catch (e) { // already showing last time's lists: keep them up rather than an error page, unless the sign-in itself failed
+    if (shown && !/permission denied|jwt|not authorized|session/i.test(e.message || "")) { renderSub("Couldn’t refresh just now. Showing your lists from last time."); return; }
+    throw e;
+  }
   Object.assign(S, d); lastLoad = Date.now();
   backfillSeasons();
   buildRanks(); buildFilters(); render();
@@ -2423,7 +2488,7 @@ function backfillSeasons() {
   const rows = [];
   const add = (uid, ids, seen) => ids.forEach((id) => {
     if (seen.has(id)) return;
-    const t = all().find((x) => x.id === id);
+    const t = byIdT(id);
     if (t && t.type === "Series" && t.aired != null) { seen.set(id, t.aired); rows.push({ user_id: uid, title_id: id, seasons: t.aired }); }
   });
   add(S.me.id, S.views, S.seen);
@@ -2499,9 +2564,16 @@ async function start() {
     if (!api) { // create the connection only once per page
       if (DEMO) api = demoApi();
       else {
-        const cfg = await fetch("/api/config", { cache: "no-store" }).then((r) => r.json()).catch(() => ({ ready: false }));
-        siteVersion = cfg.version || null;
+        // settings saved from last time are used at once; a fresh copy is fetched alongside (it also tells us the site version)
+        const cfgP = fetch("/api/config", { cache: "no-store" }).then((r) => r.json()).then((c) => { if (c.ready) local.set("wf-cfg", c); return c; }).catch(() => ({ ready: false }));
+        const saved = local.get("wf-cfg", null);
+        const cfg = saved && saved.ready ? saved : await cfgP;
         S.ytOn = !!cfg.youtube;
+        cfgP.then((c) => {
+          if (c.version) siteVersion = siteVersion || c.version;
+          S.ytOn = !!c.youtube;
+          if (c.ready && saved && c.supabaseUrl !== saved.supabaseUrl) location.reload(); // settings changed: start over with the new ones
+        });
         if (!cfg.ready) return gate(`<h1>Almost there</h1><p class="muted">The site is running, but its Supabase settings aren’t in Vercel yet (SUPABASE_URL and SUPABASE_ANON_KEY). Add them, redeploy, and reload this page.</p>`);
         api = await supabaseApi(cfg);
         api.onAuth((_s, ev) => { if (ev === "PASSWORD_RECOVERY") { RECOVERY = true; showNewPassword(); } });
@@ -2512,7 +2584,7 @@ async function start() {
     S.email = (session.user && session.user.email) || "";
     if (RECOVERY) return showNewPassword();
     $("gate").hidden = true; $("app").hidden = false;
-    $("fp").open = innerWidth < 620 ? false : local.get("wf-panel-open", false);
+    $("fp").open = phone() ? false : local.get("wf-panel-open", false);
     renderSub("Loading…");
     await reload();
   } catch (e) {
