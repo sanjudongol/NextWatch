@@ -243,3 +243,21 @@ grant execute on function public.link_partner(text), public.unlink_partner(), pu
 insert into public.profiles (id, name)
   select id, split_part(coalesce(email, ''), '@', 1) from auth.users
   on conflict (id) do nothing;
+
+-- Nightly tidy-up: trending videos only show for 4 days, so drop ones older than a week
+-- (never one anybody marked, rated or picked, one from a followed channel, or one in a topic tab)
+create or replace function public.prune_old_videos() returns integer language sql security definer set search_path = public as $$
+  with gone as (
+    delete from public.titles t where t.kind = 'yt'
+      and t.data->>'topic' is null
+      and coalesce((t.data->>'followed')::boolean, false) = false
+      and coalesce((t.data->>'alltime')::boolean, false) = false
+      and coalesce((t.data->>'trendingAt')::timestamptz, t.updated_at) < now() - interval '7 days'
+      and not exists (select 1 from public.marks m where m.title_id = t.id)
+      and not exists (select 1 from public.views v where v.title_id = t.id)
+      and not exists (select 1 from public.picks p where p.title_id = t.id)
+      and not exists (select 1 from public.follows f where f.channel_id = t.data->>'channelId')
+    returning 1)
+  select count(*)::int from gone;
+$$;
+revoke execute on function public.prune_old_videos() from public, anon, authenticated;

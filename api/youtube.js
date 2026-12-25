@@ -253,6 +253,7 @@ export async function refreshYouTube({ allTime = "auto" } = {}) {
   try { await refreshCustom(out); } catch (e) { out.errors.push("Your topics: " + e.message); }
   try { await refreshChannelTabs(out); } catch (e) { out.errors.push("Channel tabs: " + e.message); }
   await refreshFollows(out);
+  try { out.pruned = await sb("rpc/prune_old_videos", { method: "POST", body: "{}" }); } catch (e) { out.errors.push("Tidy-up: " + e.message); } // old trending videos nobody sees
   return out;
 }
 
